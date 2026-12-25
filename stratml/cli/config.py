@@ -15,7 +15,7 @@ DEFAULT_CONFIG: dict = {
     "system": "stratml",
     "mode": "beginner",
     "dataset": {"path": None, "target_column": None},
-    "execution": {"system": "stratml", "evaluation_budget": 20, "max_iterations": 5, "timeout_per_run": 300, "random_seed": 42, "tune": False},
+    "execution": {"system": "stratml", "evaluation_budget": 20, "max_iterations": 5, "timeout_per_run": 300, "random_seed": 42, "tune": False, "simulate_autosklearn": False},
     "split": {"method": "stratified", "test_size": 0.2},
     "logging": {"enable_mlflow": False, "enable_tensorboard": False, "log_level": "info"},
     "constraints": {"max_memory": None, "max_cpu": None},
@@ -29,7 +29,13 @@ DEFAULT_CONFIG: dict = {
     "ablations": {
         "enable_meta_memory": True,
         "enable_value_model": True,
+        "enable_evaluator_feedback": True,
         "condition": "full",
+    },
+    "experience": {
+        "mode": "cold",
+        "parent_run_id": None,
+        "transfer_corpus_dir": None,
     },
 }
 
@@ -86,11 +92,13 @@ def apply_cli_overrides(config: dict, args) -> dict:
         config["execution"]["tune"] = True
 
     # P1-21: Ablation controls via CLI flags
-    abl = config.setdefault("ablations", {"enable_meta_memory": True, "enable_value_model": True, "condition": "full"})
+    abl = config.setdefault("ablations", {"enable_meta_memory": True, "enable_value_model": True, "enable_evaluator_feedback": True, "condition": "full"})
     if getattr(args, "disable_meta_memory", False):
         abl["enable_meta_memory"] = False
     if getattr(args, "disable_value_model", False):
         abl["enable_value_model"] = False
+    if getattr(args, "disable_evaluator_feedback", False):
+        abl["enable_evaluator_feedback"] = False
     ablation_arg = getattr(args, "ablation", None)
     if ablation_arg is not None:
         ab_clean = str(ablation_arg).strip().lower()
@@ -98,20 +106,40 @@ def apply_cli_overrides(config: dict, args) -> dict:
             abl["enable_meta_memory"] = False
         elif ab_clean in ("value model off", "value_model_off", "no_value_model", "disable_value_model"):
             abl["enable_value_model"] = False
+        elif ab_clean in ("evaluator feedback off", "evaluator_feedback_off", "no_evaluator_feedback", "disable_evaluator_feedback"):
+            abl["enable_evaluator_feedback"] = False
         elif ab_clean in ("full", "none"):
             abl["enable_meta_memory"] = True
             abl["enable_value_model"] = True
+            abl["enable_evaluator_feedback"] = True
 
     mm = abl.get("enable_meta_memory", True)
     vm = abl.get("enable_value_model", True)
-    if mm and vm:
+    ef = abl.get("enable_evaluator_feedback", True)
+    if mm and vm and ef:
         abl["condition"] = "full"
-    elif not mm and vm:
+    elif not mm and vm and ef:
         abl["condition"] = "MetaMemory OFF"
-    elif mm and not vm:
+    elif mm and not vm and ef:
         abl["condition"] = "Value Model OFF"
+    elif mm and vm and not ef:
+        abl["condition"] = "Evaluator Feedback OFF"
     else:
-        abl["condition"] = "MetaMemory OFF, Value Model OFF"
+        parts = []
+        if not mm: parts.append("MetaMemory OFF")
+        if not vm: parts.append("Value Model OFF")
+        if not ef: parts.append("Evaluator Feedback OFF")
+        abl["condition"] = ", ".join(parts) if parts else "full"
+
+    exp = config.setdefault("experience", {"mode": "cold", "parent_run_id": None, "transfer_corpus_dir": None})
+    if getattr(args, "experience_mode", None) is not None:
+        exp["mode"] = args.experience_mode
+    if getattr(args, "parent_run_id", None) is not None:
+        exp["parent_run_id"] = args.parent_run_id
+    if getattr(args, "transfer_corpus", None) is not None:
+        exp["transfer_corpus_dir"] = args.transfer_corpus
+    if getattr(args, "simulate_autosklearn", False):
+        config["execution"]["simulate_autosklearn"] = True
 
     return config
 

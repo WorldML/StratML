@@ -51,25 +51,31 @@ def retrieve_similar_actions(
     current_run_id: Optional[str] = None,
     current_dataset_id: Optional[str] = None,
     current_dataset_fingerprint: Optional[str] = None,
+    memory_file: Optional[Path | str] = None,
+    experience_mode: Optional[str] = None,
+    exclude_dataset_id: Optional[str] = None,
+    exclude_dataset_fingerprint: Optional[str] = None,
 ) -> list[str]:
     """
     Given a DatasetMetaFeatures object, return a list of model names that
     worked well on the most similar past runs.
 
-    Respects history_mode:
-    - "independent": returns [] (previous runs cannot influence current run).
+    Respects history_mode / experience_mode:
+    - "independent" / "cold": returns [] (previous runs cannot influence current run).
     - "continual": returns experience from the SAME dataset only (excluding current run).
     - "transfer": returns experience from DIFFERENT datasets only (excluding current run).
     - "all": returns experience from all runs (excluding current run).
     """
-    if history_mode == "independent":
+    eff_mode = str(experience_mode or history_mode).strip().lower()
+    if eff_mode in ("independent", "cold"):
         return []
 
-    if not _MEMORY_FILE.exists():
+    target_file = Path(memory_file) if memory_file else _MEMORY_FILE
+    if not target_file.exists():
         return []
     try:
         records = []
-        with open(_MEMORY_FILE) as f:
+        with open(target_file, "r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
                 if line:
@@ -78,30 +84,31 @@ def retrieve_similar_actions(
         if not records:
             return []
 
+        cur_did = current_dataset_id or exclude_dataset_id
+        cur_dfp = current_dataset_fingerprint or exclude_dataset_fingerprint
+
         filtered_records = []
         for r in records:
             if current_run_id and r.get("run_id") == current_run_id:
                 continue
 
-            r_did = r.get("dataset_id")
+            r_did = r.get("dataset_id") or r.get("dataset_name")
             r_dfp = r.get("dataset_fingerprint")
 
-            if history_mode == "continual":
-                if current_dataset_fingerprint and r_dfp:
-                    if r_dfp == current_dataset_fingerprint:
+            if eff_mode == "continual":
+                if cur_dfp and r_dfp:
+                    if r_dfp == cur_dfp:
                         filtered_records.append(r)
-                elif current_dataset_id and r_did:
-                    if r_did == current_dataset_id:
+                elif cur_did and r_did:
+                    if r_did == cur_did:
                         filtered_records.append(r)
-                elif not current_dataset_fingerprint and not current_dataset_id and not r_did and not r_dfp:
+                elif not cur_dfp and not cur_did and not r_did and not r_dfp:
                     filtered_records.append(r)
-            elif history_mode == "transfer":
-                if current_dataset_fingerprint and r_dfp:
-                    if r_dfp != current_dataset_fingerprint:
-                        filtered_records.append(r)
-                elif current_dataset_id and r_did:
-                    if r_did != current_dataset_id:
-                        filtered_records.append(r)
+            elif eff_mode == "transfer":
+                match_dfp = bool(cur_dfp and r_dfp and r_dfp == cur_dfp)
+                match_did = bool(cur_did and r_did and r_did == cur_did)
+                if not match_dfp and not match_did:
+                    filtered_records.append(r)
             else:  # "all"
                 filtered_records.append(r)
 
@@ -165,9 +172,16 @@ def record_run(
     run_id: str,
     dataset_id: Optional[str] = None,
     dataset_fingerprint: Optional[str] = None,
+    condition: Optional[str] = None,
+    experience_mode: Optional[str] = None,
+    seed: Optional[int] = None,
+    memory_file: Optional[Path] = None,
 ) -> None:
     """Persist a completed run's meta-features and best outcome."""
-    _MEMORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    from datetime import datetime, timezone
+
+    target_file = memory_file or _MEMORY_FILE
+    target_file.parent.mkdir(parents=True, exist_ok=True)
     if hasattr(meta_features, "num_samples"):
         mf_dict = {
             "num_samples": meta_features.num_samples,
@@ -197,9 +211,13 @@ def record_run(
         "run_id": run_id,
         "dataset_id": dataset_id,
         "dataset_fingerprint": dataset_fingerprint,
+        "condition": condition or "full",
+        "experience_mode": experience_mode or "cold",
+        "seed": seed,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
         "best_model": best_model,
         "best_score": best_score,
         "meta_features": mf_dict,
     }
-    with open(_MEMORY_FILE, "a") as f:
+    with open(target_file, "a", encoding="utf-8") as f:
         f.write(json.dumps(entry) + "\n")

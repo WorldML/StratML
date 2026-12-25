@@ -382,11 +382,12 @@ class TestValueModelEncoding:
         vec = _encode_state_action(state, "switch_model")
         assert len(vec) == 13
 
-    def test_stub_returns_neutral_values(self):
-        from stratml.decision.learning.value_model import predict
+    def test_stub_returns_neutral_values(self, tmp_path, monkeypatch):
+        import stratml.decision.learning.value_model as vm
+        monkeypatch.setattr(vm, "_DATASET_PATH", tmp_path / "empty.csv")
         state = _make_state()
         candidates = [CandidateAction(action_type="switch_model", parameters={})]
-        preds = predict(state, candidates)
+        preds = vm.predict(state, candidates)
         # In stub mode (< 50 rows), predicted_gain should be 0.05
         assert preds[0].predicted_gain == 0.05
         assert preds[0].predicted_cost == 0.5
@@ -788,7 +789,7 @@ class TestCoordinatorAdaptiveWeights:
         called = {"n": 0}
         original = coord._load_agent_weights
 
-        def tracking():
+        def tracking(**kwargs):
             called["n"] += 1
             return original()
 

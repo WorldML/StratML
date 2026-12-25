@@ -20,14 +20,17 @@ from stratml.core.schemas import CandidateAction, StateObject
 # Run-specific path — overridden by DecisionEngine.__init__
 _DATASET_PATH = Path("runs/decision_logs/decision_dataset.csv")
 
-# Unified path — accumulates across all runs for value model training
-_UNIFIED_PATH = Path("runs/decision_logs/decision_dataset.csv")
+# Unified path — accumulates across all runs for value model training (or None for isolated runs)
+_UNIFIED_PATH: Path | None = Path("runs/decision_logs/decision_dataset.csv")
 
 _COLUMNS = [
     "dataset_id",
     "dataset_fingerprint",
     "run_id",
     "seed",
+    "condition",
+    "experience_mode",
+    "timestamp",
     "experiment_id",
     "iteration",
     "primary_metric",
@@ -75,8 +78,13 @@ def record(
     dataset_id: str | None = None,
     dataset_fingerprint: str | None = None,
     seed: int | None = None,
+    condition: str | None = None,
+    experience_mode: str | None = None,
+    timestamp: str | None = None,
 ) -> None:
     """Append a row for the selected action. observed_gain left blank until backfilled."""
+    from datetime import datetime, timezone
+
     eff_run_id = run_id or getattr(state.meta, "run_id", None) or "unknown_run"
     eff_dataset_id = (
         dataset_id
@@ -90,12 +98,18 @@ def record(
         or "unknown_fingerprint"
     )
     eff_seed = seed if seed is not None else getattr(state.meta, "seed", 42)
+    eff_condition = condition or "full"
+    eff_exp_mode = experience_mode or "cold"
+    eff_time = timestamp or getattr(state.meta, "timestamp", None) or datetime.now(timezone.utc).isoformat()
 
     row = {
         "dataset_id": eff_dataset_id,
         "dataset_fingerprint": eff_dataset_fingerprint,
         "run_id": eff_run_id,
         "seed": eff_seed,
+        "condition": eff_condition,
+        "experience_mode": eff_exp_mode,
+        "timestamp": eff_time,
         "experiment_id": state.meta.experiment_id,
         "iteration": state.meta.iteration,
         "primary_metric": state.objective.primary_metric,
@@ -127,8 +141,8 @@ def record(
 
     _append(_DATASET_PATH, row, not _DATASET_PATH.exists())
 
-    # Also write to unified path (skip if same as run-specific)
-    if _UNIFIED_PATH != _DATASET_PATH:
+    # Also write to unified path (skip if None or same as run-specific)
+    if _UNIFIED_PATH is not None and _UNIFIED_PATH != _DATASET_PATH:
         _append(_UNIFIED_PATH, row, not _UNIFIED_PATH.exists())
 
 
@@ -147,7 +161,10 @@ def backfill_last_gain(
     iteration, and dataset identity/fingerprint to prevent cross-run contamination.
     """
     updated_any = False
-    for path in {_DATASET_PATH, _UNIFIED_PATH}:
+    targets = [_DATASET_PATH]
+    if _UNIFIED_PATH is not None and _UNIFIED_PATH != _DATASET_PATH:
+        targets.append(_UNIFIED_PATH)
+    for path in targets:
         if not path.exists():
             continue
         try:

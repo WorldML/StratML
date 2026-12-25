@@ -56,11 +56,13 @@ def apply_cli_overrides(config, args):
         config["dataset"]["path"] = args.path
 
     # P1-21: Ablation controls via CLI flags
-    abl = config.setdefault("ablations", {"enable_meta_memory": True, "enable_value_model": True, "condition": "full"})
+    abl = config.setdefault("ablations", {"enable_meta_memory": True, "enable_value_model": True, "enable_evaluator_feedback": True, "condition": "full"})
     if getattr(args, "disable_meta_memory", False):
         abl["enable_meta_memory"] = False
     if getattr(args, "disable_value_model", False):
         abl["enable_value_model"] = False
+    if getattr(args, "disable_evaluator_feedback", False):
+        abl["enable_evaluator_feedback"] = False
     ablation_arg = getattr(args, "ablation", None)
     if ablation_arg is not None:
         ab_clean = str(ablation_arg).strip().lower()
@@ -68,20 +70,38 @@ def apply_cli_overrides(config, args):
             abl["enable_meta_memory"] = False
         elif ab_clean in ("value model off", "value_model_off", "no_value_model", "disable_value_model"):
             abl["enable_value_model"] = False
+        elif ab_clean in ("evaluator feedback off", "evaluator_feedback_off", "no_evaluator_feedback", "disable_evaluator_feedback"):
+            abl["enable_evaluator_feedback"] = False
         elif ab_clean in ("full", "none"):
             abl["enable_meta_memory"] = True
             abl["enable_value_model"] = True
+            abl["enable_evaluator_feedback"] = True
 
     mm = abl.get("enable_meta_memory", True)
     vm = abl.get("enable_value_model", True)
-    if mm and vm:
+    ef = abl.get("enable_evaluator_feedback", True)
+    if mm and vm and ef:
         abl["condition"] = "full"
-    elif not mm and vm:
+    elif not mm and vm and ef:
         abl["condition"] = "MetaMemory OFF"
-    elif mm and not vm:
+    elif mm and not vm and ef:
         abl["condition"] = "Value Model OFF"
+    elif mm and vm and not ef:
+        abl["condition"] = "Evaluator Feedback OFF"
     else:
-        abl["condition"] = "MetaMemory OFF, Value Model OFF"
+        parts = []
+        if not mm: parts.append("MetaMemory OFF")
+        if not vm: parts.append("Value Model OFF")
+        if not ef: parts.append("Evaluator Feedback OFF")
+        abl["condition"] = ", ".join(parts) if parts else "full"
+
+    exp = config.setdefault("experience", {"mode": "cold", "parent_run_id": None, "transfer_corpus_dir": None})
+    if getattr(args, "experience_mode", None) is not None:
+        exp["mode"] = args.experience_mode
+    if getattr(args, "parent_run_id", None) is not None:
+        exp["parent_run_id"] = args.parent_run_id
+    if getattr(args, "transfer_corpus", None) is not None:
+        exp["transfer_corpus_dir"] = args.transfer_corpus
 
     return config
 
@@ -354,7 +374,7 @@ def main():
     # ── run ───────────────────────────────────────────────────────────────────
     run = sub.add_parser("run", help="Run the AutoML pipeline")
     run.add_argument("config", nargs="?", default="config.yaml", help="Path to config.yaml (optional if --path provided)")
-    run.add_argument("--system", choices=["stratml", "random_search"], default="stratml", help="AutoML system to run (stratml | random_search)")
+    run.add_argument("--system", choices=["stratml", "random_search", "autosklearn", "auto-sklearn"], default="stratml", help="AutoML system to run (stratml | random_search | autosklearn)")
     run.add_argument("--budget", type=int, help="Model evaluation budget ceiling (e.g. 10 or 20)")
     run.add_argument("--seed", type=int, default=None, help="Random seed for reproducibility")
     run.add_argument("--path")
@@ -369,7 +389,12 @@ def main():
     run.add_argument("--batch-size", type=int)
     run.add_argument("--disable-meta-memory", action="store_true", help="Disable MetaMemory retrieval")
     run.add_argument("--disable-value-model", action="store_true", help="Disable Value Model predictions")
-    run.add_argument("--ablation", type=str, help="Ablation condition: full | MetaMemory OFF | Value Model OFF")
+    run.add_argument("--disable-evaluator-feedback", action="store_true", help="Disable Evaluator feedback in coordinator weighting")
+    run.add_argument("--ablation", type=str, help="Ablation condition: full | MetaMemory OFF | Value Model OFF | Evaluator Feedback OFF")
+    run.add_argument("--experience-mode", choices=["cold", "transfer", "continual"], default=None, help="Experience mode: cold | transfer | continual")
+    run.add_argument("--parent-run-id", type=str, default=None, help="Parent run ID for continual experience mode")
+    run.add_argument("--transfer-corpus", type=str, default=None, help="Directory path to frozen transfer corpus")
+    run.add_argument("--simulate-autosklearn", action="store_true", help="Explicitly enable simulated Auto-sklearn for testing/diagnostics only (default: False)")
 
     # ── validate-config ───────────────────────────────────────────────────────
     vc = sub.add_parser("validate-config", help="Validate a config file")

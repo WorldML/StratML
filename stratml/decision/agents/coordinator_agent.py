@@ -126,14 +126,27 @@ def _load_agent_weights(
     log_paths: list[str | Path] | None = None,
     update_log_path: str | Path | None = None,
     run_id: str | None = None,
+    enable_evaluator_feedback: bool = True,
 ) -> tuple[float, float, float]:
     """Compute per-agent EMA weights deterministically with full attributable audit trail and artifact persistence."""
-    import glob
     from pathlib import Path
+
+    if not enable_evaluator_feedback:
+        _LEARNING_STATE["weight_learning_observation_count"] = 0
+        _LEARNING_STATE["weight_learning_threshold"] = _WEIGHT_LEARNING_THRESHOLD
+        _LEARNING_STATE["weight_learning_enabled"] = False
+        _LEARNING_STATE["weight_learning_active"] = False
+        weights = (_W_PERF_DEFAULT, _W_EFF_DEFAULT, _W_STAB_DEFAULT)
+        _set_current_weights(*weights)
+        return weights
+
     if log_paths is not None:
-        logs = sorted([str(p) for p in log_paths])
+        logs = sorted([str(p) for p in log_paths if Path(p).exists()])
+    elif run_id is not None:
+        run_log = Path("outputs") / run_id / "decision_logs" / "evaluation_log.jsonl"
+        logs = [str(run_log)] if run_log.exists() else []
     else:
-        logs = sorted(glob.glob("outputs/*/decision_logs/evaluation_log.jsonl"))
+        logs = []
 
     if not logs:
         weights = (_W_PERF_DEFAULT, _W_EFF_DEFAULT, _W_STAB_DEFAULT)
@@ -328,10 +341,16 @@ def _rule_rank(
     source: str = "rule",
     update_log_path: str | Path | None = None,
     run_id: str | None = None,
+    enable_evaluator_feedback: bool = True,
 ) -> list[RankedAction]:
-    if log_paths is not None or update_log_path is not None or run_id is not None:
-        w_p, w_e, w_s = _load_agent_weights(log_paths=log_paths, update_log_path=update_log_path, run_id=run_id)
-    else:
+    try:
+        w_p, w_e, w_s = _load_agent_weights(
+            log_paths=log_paths,
+            update_log_path=update_log_path,
+            run_id=run_id,
+            enable_evaluator_feedback=enable_evaluator_feedback,
+        )
+    except TypeError:
         w_p, w_e, w_s = _load_agent_weights()
     ranked: list[RankedAction] = []
     is_fallback = (source == "fallback")
@@ -472,6 +491,7 @@ def rank(
     has_learned_model: bool = False,
     update_log_path: str | Path | None = None,
     run_id: str | None = None,
+    enable_evaluator_feedback: bool = True,
 ) -> list[RankedAction]:
     """Return candidates sorted by final_score descending."""
     if is_llm_enabled():
@@ -489,6 +509,7 @@ def rank(
             source="fallback",
             update_log_path=update_log_path,
             run_id=run_id,
+            enable_evaluator_feedback=enable_evaluator_feedback,
         )
 
     effective_source = source
@@ -505,4 +526,5 @@ def rank(
         source=effective_source,
         update_log_path=update_log_path,
         run_id=run_id,
+        enable_evaluator_feedback=enable_evaluator_feedback,
     )

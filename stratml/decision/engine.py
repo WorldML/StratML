@@ -53,9 +53,13 @@ class DecisionEngine:
         dl_hyperparams: Optional[dict] = None,
         seed: int = 42,
         history_mode: str = "independent",
+        experience_mode: Optional[str] = None,
+        parent_run_id: Optional[str] = None,
+        transfer_corpus_dir: Optional[str | Path] = None,
         llm_mode: Optional[bool] = None,
         enable_meta_memory: bool = True,
         enable_value_model: bool = True,
+        enable_evaluator_feedback: bool = True,
     ) -> None:
         self.primary_metric    = primary_metric
         self.optimization_goal = optimization_goal
@@ -75,9 +79,45 @@ class DecisionEngine:
         self.dl_hyperparams    = dl_hyperparams or {}
         self.seed              = seed
         self._rng              = random.Random(seed)
-        self.history_mode      = history_mode
-        self.enable_meta_memory = enable_meta_memory
-        self.enable_value_model = enable_value_model
+
+        # Experience mode resolution: cold | transfer | continual | independent
+        if experience_mode:
+            exp_clean = str(experience_mode).strip().lower()
+            self.experience_mode = exp_clean
+            self.history_mode = "cold" if exp_clean == "cold" else exp_clean
+        elif history_mode:
+            hm_clean = str(history_mode).strip().lower()
+            self.history_mode = hm_clean
+            self.experience_mode = hm_clean
+        else:
+            self.experience_mode = "cold"
+            self.history_mode = "cold"
+        self.parent_run_id = parent_run_id
+        self.transfer_corpus_dir = Path(transfer_corpus_dir) if transfer_corpus_dir else None
+
+        # Ablation controls
+        self.enable_meta_memory = bool(enable_meta_memory)
+        self.enable_value_model = bool(enable_value_model)
+        self.enable_evaluator_feedback = bool(enable_evaluator_feedback)
+
+        # Canonical condition string
+        mm = self.enable_meta_memory
+        vm = self.enable_value_model
+        ef = self.enable_evaluator_feedback
+        if mm and vm and ef:
+            self.condition = "full"
+        elif not mm and vm and ef:
+            self.condition = "MetaMemory OFF"
+        elif mm and not vm and ef:
+            self.condition = "Value Model OFF"
+        elif mm and vm and not ef:
+            self.condition = "Evaluator Feedback OFF"
+        else:
+            parts = []
+            if not mm: parts.append("MetaMemory OFF")
+            if not vm: parts.append("Value Model OFF")
+            if not ef: parts.append("Evaluator Feedback OFF")
+            self.condition = ", ".join(parts) if parts else "full"
 
         if not run_id:
             now_str = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
@@ -110,20 +150,33 @@ class DecisionEngine:
         decision_logger._LOG_DIR      = self._out_dir / "decision_logs"
         counterfactual._CF_LOG        = self._out_dir / "decision_logs" / "counterfactual_log.jsonl"
         dataset_builder._DATASET_PATH = self._out_dir / "decision_logs" / "decision_dataset.csv"
-        dataset_builder._UNIFIED_PATH = Path("runs/decision_logs/decision_dataset.csv")
 
-        # Configure value model history mode and corpus path
-        _value_model._HISTORY_MODE = self.history_mode
-        if self.history_mode == "independent":
+        # Experience mode routing
+        if self.experience_mode == "cold":
+            dataset_builder._UNIFIED_PATH = None
             _value_model._DATASET_PATH = self._out_dir / "decision_logs" / "decision_dataset.csv"
+            _value_model._HISTORY_MODE = "cold"
+        elif self.experience_mode == "transfer":
+            dataset_builder._UNIFIED_PATH = None  # Read-only! Never append to transfer corpus!
+            t_dir = self.transfer_corpus_dir or Path("runs/transfer_corpus")
+            if not t_dir.exists() and Path("runs/decision_logs").exists():
+                t_dir = Path("runs/decision_logs")
+            _value_model._DATASET_PATH = t_dir / "decision_dataset.csv"
+            _value_model._HISTORY_MODE = "transfer"
+        elif self.experience_mode == "continual":
+            if self.parent_run_id:
+                p_dir = Path("outputs") / self.parent_run_id / "decision_logs"
+                dataset_builder._UNIFIED_PATH = None
+                _value_model._DATASET_PATH = p_dir / "decision_dataset.csv"
+            else:
+                c_dir = Path("runs/decision_logs")
+                dataset_builder._UNIFIED_PATH = c_dir / "decision_dataset.csv"
+                _value_model._DATASET_PATH = c_dir / "decision_dataset.csv"
+            _value_model._HISTORY_MODE = "continual"
         else:
+            dataset_builder._UNIFIED_PATH = Path("runs/decision_logs/decision_dataset.csv")
             _value_model._DATASET_PATH = Path("runs/decision_logs/decision_dataset.csv")
-
-        # MetaMemory isolation
-        if self.history_mode == "independent":
-            _meta_memory._MEMORY_FILE = self._out_dir / "decision_logs" / "meta_memory.jsonl"
-        elif "outputs" in str(_meta_memory._MEMORY_FILE):
-            _meta_memory._MEMORY_FILE = Path("runs/decision_logs/meta_memory.jsonl")
+            _value_model._HISTORY_MODE = self.history_mode
 
         # Record resolved LLM configuration (P0-7 & P0-3)
         set_llm_mode(llm_mode)
@@ -188,15 +241,8 @@ class DecisionEngine:
 
         now_iso = datetime.now(timezone.utc).isoformat()
 
-        if self.history_mode == "independent":
-            corpus_path = self._out_dir / "decision_logs" / "decision_dataset.csv"
-            meta_memory_path = self._out_dir / "decision_logs" / "meta_memory.jsonl"
-        else:
-            corpus_path = Path("runs/decision_logs/decision_dataset.csv")
-            meta_memory_path = Path("runs/decision_logs/meta_memory.jsonl")
-
-        def _compute_hash(p: Path) -> Optional[str]:
-            if not p.exists() or p.stat().st_size == 0:
+        def _compute_hash(p: Optional[Path]) -> Optional[str]:
+            if p is None or not p.exists() or p.stat().st_size == 0:
                 return None
             h = hashlib.sha256()
             with open(p, "rb") as f:
@@ -204,34 +250,60 @@ class DecisionEngine:
                     h.update(chunk)
             return h.hexdigest()
 
-        # If value model is disabled, no decision corpus is consumed
+        if self.experience_mode == "cold":
+            corpus_path = None
+            meta_memory_path = None
+            experience_source = "none"
+        elif self.experience_mode in ("independent", "none") or self.history_mode == "independent":
+            corpus_path = self._out_dir / "decision_logs" / "decision_dataset.csv"
+            meta_memory_path = self._out_dir / "decision_logs" / "meta_memory.jsonl"
+            experience_source = "none"
+        elif self.experience_mode == "transfer":
+            t_dir = self.transfer_corpus_dir or Path("runs/transfer_corpus")
+            if not t_dir.exists() and Path("runs/decision_logs").exists():
+                t_dir = Path("runs/decision_logs")
+            corpus_path = t_dir / "decision_dataset.csv"
+            meta_memory_path = t_dir / "meta_memory.jsonl"
+            experience_source = "frozen_transfer_corpus"
+        elif self.experience_mode == "continual":
+            if self.parent_run_id:
+                p_dir = Path("outputs") / self.parent_run_id / "decision_logs"
+                corpus_path = p_dir / "decision_dataset.csv"
+                meta_memory_path = p_dir / "meta_memory.jsonl"
+            else:
+                c_dir = Path("runs/decision_logs")
+                corpus_path = c_dir / "decision_dataset.csv"
+                meta_memory_path = c_dir / "meta_memory.jsonl"
+            experience_source = "continual"
+        else:
+            corpus_path = Path("runs/decision_logs/decision_dataset.csv")
+            meta_memory_path = Path("runs/decision_logs/meta_memory.jsonl")
+            experience_source = "shared"
+
         if self.enable_value_model:
-            c_hash = _compute_hash(corpus_path)
-            c_path_str = str(corpus_path)
+            c_path_str = str(corpus_path) if corpus_path is not None else None
+            c_hash = _compute_hash(corpus_path) if (corpus_path is not None and corpus_path.exists()) else None
         else:
-            c_hash = None
             c_path_str = None
+            c_hash = None
 
-        # If meta memory is disabled, no meta memory file is consumed
         if self.enable_meta_memory:
-            m_hash = _compute_hash(meta_memory_path)
-            m_path_str = str(meta_memory_path)
+            m_path_str = str(meta_memory_path) if meta_memory_path is not None else None
+            m_hash = _compute_hash(meta_memory_path) if (meta_memory_path is not None and meta_memory_path.exists()) else None
         else:
-            m_hash = None
             m_path_str = None
+            m_hash = None
 
-        condition = (
-            "full" if (self.enable_meta_memory and self.enable_value_model)
-            else ("MetaMemory OFF" if (not self.enable_meta_memory and self.enable_value_model)
-            else ("Value Model OFF" if (self.enable_meta_memory and not self.enable_value_model)
-            else "MetaMemory OFF, Value Model OFF"))
-        )
 
         snapshot = {
             "history_mode": self.history_mode,
+            "experience_mode": self.experience_mode,
+            "experience_source": experience_source,
+            "parent_run_id": self.parent_run_id,
             "value_model_enabled": self.enable_value_model,
             "meta_memory_enabled": self.enable_meta_memory,
-            "condition": condition,
+            "evaluator_feedback_enabled": self.enable_evaluator_feedback,
+            "condition": self.condition,
             "start_timestamp": now_iso,
             "decision_corpus": {
                 "path": c_path_str,
@@ -275,6 +347,11 @@ class DecisionEngine:
 
         meta = _extract_meta(profile)
         if self.enable_meta_memory:
+            mem_file = None
+            if self.parent_run_id:
+                mem_file = Path("outputs") / self.parent_run_id / "decision_logs" / "meta_memory.jsonl"
+            elif self.transfer_corpus_dir:
+                mem_file = Path(self.transfer_corpus_dir) / "meta_memory.jsonl"
             try:
                 similar_models = _meta_memory.retrieve_similar_actions(
                     meta,
@@ -282,9 +359,19 @@ class DecisionEngine:
                     current_run_id=self.run_id,
                     current_dataset_id=profile.dataset_name,
                     current_dataset_fingerprint=self._dataset_fingerprint,
+                    memory_file=mem_file,
                 )
             except TypeError:
-                similar_models = _meta_memory.retrieve_similar_actions(meta)
+                try:
+                    similar_models = _meta_memory.retrieve_similar_actions(
+                        meta,
+                        history_mode=self.history_mode,
+                        current_run_id=self.run_id,
+                        current_dataset_id=profile.dataset_name,
+                        current_dataset_fingerprint=self._dataset_fingerprint,
+                    )
+                except TypeError:
+                    similar_models = _meta_memory.retrieve_similar_actions(meta)
         else:
             similar_models = []
         allowed = self.allowed_models
@@ -419,9 +506,20 @@ class DecisionEngine:
             actual_fits=self.actual_fits,
         )
         if self._last_decision is not None:
-            eval_log = self._out_dir / "decision_logs" / "evaluation_log.jsonl"
-            evaluator_agent._EVAL_LOG = eval_log
-            eval_record = evaluator_agent.audit(self._last_decision, result, state)
+            if self.enable_evaluator_feedback:
+                eval_log = self._out_dir / "decision_logs" / "evaluation_log.jsonl"
+                evaluator_agent._EVAL_LOG = eval_log
+                eval_record = evaluator_agent.audit(self._last_decision, result, state)
+                eval_summary = {
+                    "decision_validity": getattr(eval_record, "decision_validity", None),
+                    "quality_risk": getattr(eval_record, "quality_risk", None),
+                    "counterfactual_impact": getattr(eval_record, "counterfactual_impact", None),
+                    "action_verdict": getattr(eval_record, "action_verdict", None),
+                    "rationale": getattr(eval_record, "rationale", None),
+                } if eval_record else None
+            else:
+                eval_record = None
+                eval_summary = None
 
             # Reconstructable trajectory (P0-25 & P1-25): Link execution result and evaluator result to previous decision record
             next_state_id = f"{result.experiment_id}_{result.iteration}"
@@ -436,13 +534,6 @@ class DecisionEngine:
                 "action_outcome": self._last_action_outcome,
                 "gain": gain,
             }
-            eval_summary = {
-                "decision_validity": getattr(eval_record, "decision_validity", None),
-                "quality_risk": getattr(eval_record, "quality_risk", None),
-                "counterfactual_impact": getattr(eval_record, "counterfactual_impact", None),
-                "action_verdict": getattr(eval_record, "action_verdict", None),
-                "rationale": getattr(eval_record, "rationale", None),
-            } if eval_record else None
 
             decision_logger.update_outcome(
                 experiment_id=self._last_decision.experiment_id,
@@ -489,7 +580,7 @@ class DecisionEngine:
 
         update_log = self._out_dir / "decision_logs" / "coordinator_weight_updates.jsonl"
         eval_log = self._out_dir / "decision_logs" / "evaluation_log.jsonl"
-        log_paths = [eval_log] if eval_log.exists() else None
+        log_paths = [eval_log] if (self.enable_evaluator_feedback and eval_log.exists()) else []
 
         ranked = coordinator_agent.rank(
             state,
@@ -501,6 +592,7 @@ class DecisionEngine:
             has_learned_model=(self.enable_value_model and has_learned_model),
             update_log_path=update_log,
             run_id=self.run_id,
+            enable_evaluator_feedback=self.enable_evaluator_feedback,
         )
 
         decision = select(state, ranked, rng=self._rng)
@@ -521,6 +613,8 @@ class DecisionEngine:
             dataset_id=self._profile.dataset_name if self._profile else None,
             dataset_fingerprint=self._dataset_fingerprint,
             seed=self.seed,
+            condition=self.condition,
+            experience_mode=self.experience_mode,
         )
 
         # Coordinator weights used for this decision (P0-23)
@@ -582,6 +676,7 @@ class DecisionEngine:
                 meta = _extract_meta(self._profile)
                 best_model = self._best_model or (state.search.models_tried[-1] if state.search.models_tried else "unknown")
                 best_score_to_record = self._best_val_score if self._best_val_score is not None else state.trajectory.best_score
+                mem_file = self._out_dir / "decision_logs" / "meta_memory.jsonl"
                 try:
                     _meta_memory.record_run(
                         meta,
@@ -590,6 +685,10 @@ class DecisionEngine:
                         self.run_id,
                         dataset_id=self._profile.dataset_name,
                         dataset_fingerprint=self._dataset_fingerprint,
+                        condition=self.condition,
+                        experience_mode=self.experience_mode,
+                        seed=self.seed,
+                        memory_file=mem_file,
                     )
                 except TypeError:
                     _meta_memory.record_run(

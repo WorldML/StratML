@@ -19,9 +19,9 @@ import stratml.decision.learning.dataset_builder as _db
 log = logging.getLogger(__name__)
 
 
-def _load_calibration_pairs(csv_path: Path):
+def _load_calibration_pairs(csv_path: Path | None):
     """Return (predicted, actual) arrays, or (None, None) if insufficient data."""
-    if not csv_path.exists():
+    if csv_path is None or not csv_path.exists():
         return None, None
     try:
         import pandas as pd
@@ -42,7 +42,8 @@ def _load_calibration_pairs(csv_path: Path):
 
 def calibrate(predictions: list[ValuePrediction]) -> list[ValuePrediction]:
     """Correct predicted gains using fitted IsotonicRegression when data is available."""
-    y_pred_train, y_true_train = _load_calibration_pairs(_db._UNIFIED_PATH)
+    cal_path = _db._UNIFIED_PATH or _db._DATASET_PATH
+    y_pred_train, y_true_train = _load_calibration_pairs(cal_path)
 
     if y_pred_train is not None:
         try:

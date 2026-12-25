@@ -60,6 +60,9 @@ class ExecutionOrchestrator:
         budget: int | None = None,
         resolved_config: Optional[dict] = None,
         system: str = "stratml",
+        experience_mode: str = "cold",
+        parent_run_id: Optional[str] = None,
+        transfer_corpus_dir: Optional[str | Path] = None,
     ) -> None:
         self.send_profile  = send_profile
         self.send_result   = send_result
@@ -70,6 +73,9 @@ class ExecutionOrchestrator:
         self.enable_mlflow = enable_mlflow
         self.tune          = tune
         self.system        = system
+        self.experience_mode = str(experience_mode).strip().lower()
+        self.parent_run_id = parent_run_id
+        self.transfer_corpus_dir = Path(transfer_corpus_dir) if transfer_corpus_dir else None
         # Canonical budget resolution: evaluation_budget > budget > max_iterations > default (20)
         if evaluation_budget is not None:
             self._evaluation_budget = int(evaluation_budget)
@@ -126,11 +132,47 @@ class ExecutionOrchestrator:
     def _run_internal(self, dataset_path: str, target_column: str) -> None:
         # ── Capture start snapshot before any profiling, training, or decision cycle can mutate experience (P1-28 & P1-30) ──
         engine = getattr(self.send_profile, "__self__", None)
-        if engine is not None and self.resolved_config and "ablations" in self.resolved_config:
-            if "enable_meta_memory" in self.resolved_config["ablations"]:
-                engine.enable_meta_memory = self.resolved_config["ablations"]["enable_meta_memory"]
-            if "enable_value_model" in self.resolved_config["ablations"]:
-                engine.enable_value_model = self.resolved_config["ablations"]["enable_value_model"]
+        if engine is not None:
+            if self.resolved_config and "ablations" in self.resolved_config:
+                if "enable_meta_memory" in self.resolved_config["ablations"]:
+                    engine.enable_meta_memory = self.resolved_config["ablations"]["enable_meta_memory"]
+                if "enable_value_model" in self.resolved_config["ablations"]:
+                    engine.enable_value_model = self.resolved_config["ablations"]["enable_value_model"]
+                if "enable_evaluator_feedback" in self.resolved_config["ablations"]:
+                    engine.enable_evaluator_feedback = self.resolved_config["ablations"]["enable_evaluator_feedback"]
+            if self.resolved_config and "experience" in self.resolved_config:
+                exp_c = self.resolved_config["experience"]
+                if "mode" in exp_c:
+                    engine.experience_mode = exp_c["mode"]
+                    self.experience_mode = exp_c["mode"]
+                if "parent_run_id" in exp_c:
+                    engine.parent_run_id = exp_c["parent_run_id"]
+                    self.parent_run_id = exp_c["parent_run_id"]
+                if "transfer_corpus_dir" in exp_c:
+                    engine.transfer_corpus_dir = Path(exp_c["transfer_corpus_dir"]) if exp_c["transfer_corpus_dir"] else None
+                    self.transfer_corpus_dir = engine.transfer_corpus_dir
+
+        import hashlib
+        def _compute_hash(p: Optional[Path]) -> Optional[str]:
+            if p is None or not p.exists() or p.stat().st_size == 0:
+                return None
+            h = hashlib.sha256()
+            with open(p, "rb") as f:
+                while chunk := f.read(65536):
+                    h.update(chunk)
+            return h.hexdigest()
+
+        # Capture transfer corpus hash before execution (Section 5)
+        self.transfer_corpus_csv_before_hash = None
+        self.transfer_corpus_meta_before_hash = None
+        if self.experience_mode == "transfer":
+            t_dir = self.transfer_corpus_dir or getattr(engine, "transfer_corpus_dir", None) or Path("runs/transfer_corpus")
+            if not t_dir.exists() and Path("runs/decision_logs").exists():
+                t_dir = Path("runs/decision_logs")
+            self._transfer_corpus_dir_resolved = t_dir
+            self.transfer_corpus_csv_before_hash = _compute_hash(t_dir / "decision_dataset.csv")
+            self.transfer_corpus_meta_before_hash = _compute_hash(t_dir / "meta_memory.jsonl")
+
         if engine is not None and hasattr(engine, "capture_start_snapshot"):
             self.start_snapshot = engine.capture_start_snapshot(lock=True)
         else:
@@ -658,21 +700,45 @@ class ExecutionOrchestrator:
         # Resolved ablations and condition (P1-21)
         enable_mm = getattr(engine, "enable_meta_memory", True)
         enable_vm = getattr(engine, "enable_value_model", True)
+        enable_ef = getattr(engine, "enable_evaluator_feedback", True)
         if self.resolved_config and "ablations" in self.resolved_config:
             enable_mm = self.resolved_config["ablations"].get("enable_meta_memory", enable_mm)
             enable_vm = self.resolved_config["ablations"].get("enable_value_model", enable_vm)
+            enable_ef = self.resolved_config["ablations"].get("enable_evaluator_feedback", enable_ef)
 
-        if enable_mm and enable_vm:
+        if enable_mm and enable_vm and enable_ef:
             condition = "full"
-        elif not enable_mm and enable_vm:
+        elif not enable_mm and enable_vm and enable_ef:
             condition = "MetaMemory OFF"
-        elif enable_mm and not enable_vm:
+        elif enable_mm and not enable_vm and enable_ef:
             condition = "Value Model OFF"
+        elif enable_mm and enable_vm and not enable_ef:
+            condition = "Evaluator Feedback OFF"
         else:
-            condition = "MetaMemory OFF, Value Model OFF"
+            parts = []
+            if not enable_mm: parts.append("MetaMemory OFF")
+            if not enable_vm: parts.append("Value Model OFF")
+            if not enable_ef: parts.append("Evaluator Feedback OFF")
+            condition = ", ".join(parts) if parts else "full"
+
+        # Check transfer corpus hash after run (Section 5)
+        transfer_corpus_csv_after_hash = None
+        transfer_corpus_meta_after_hash = None
+        corpus_unmodified = True
+        if self.experience_mode == "transfer":
+            t_dir = self.transfer_corpus_dir or getattr(engine, "transfer_corpus_dir", None) or Path("runs/transfer_corpus")
+            if not t_dir.exists() and Path("runs/decision_logs").exists():
+                t_dir = Path("runs/decision_logs")
+            transfer_corpus_csv_after_hash = _compute_hash(t_dir / "decision_dataset.csv")
+            transfer_corpus_meta_after_hash = _compute_hash(t_dir / "meta_memory.jsonl")
+            corpus_unmodified = (
+                transfer_corpus_csv_after_hash == self.transfer_corpus_csv_before_hash
+                and transfer_corpus_meta_after_hash == self.transfer_corpus_meta_before_hash
+            )
 
         # Warm start start snapshot resolution (P1-28 & P1-30)
         history_mode = getattr(engine, "history_mode", "independent")
+        experience_mode = getattr(engine, "experience_mode", self.experience_mode)
         if not hasattr(self, "start_snapshot") or self.start_snapshot is None:
             if engine is not None and hasattr(engine, "capture_start_snapshot"):
                 self.start_snapshot = engine.capture_start_snapshot(lock=True)
@@ -686,10 +752,20 @@ class ExecutionOrchestrator:
         corpus_path_val = start_corpus.get("path")
         meta_path_val = start_meta.get("path")
 
-        if corpus_path_val is None and enable_vm:
+        if not enable_vm or experience_mode == "cold":
+            corpus_path_val = None
+            start_corpus_hash = None
+        elif corpus_path_val is None:
             corpus_path_val = str(Path("outputs") / self.run_id / "decision_logs" / "decision_dataset.csv" if history_mode == "independent" else Path("runs/decision_logs/decision_dataset.csv"))
-        if meta_path_val is None and enable_mm:
+
+        if not enable_mm or experience_mode == "cold":
+            meta_path_val = None
+            start_meta_hash = None
+        elif meta_path_val is None:
             meta_path_val = str(Path("outputs") / self.run_id / "decision_logs" / "meta_memory.jsonl" if history_mode == "independent" else Path("runs/decision_logs/meta_memory.jsonl"))
+
+
+        experience_source = self.start_snapshot.get("experience_source", "none")
 
         resolved_exp_config = {
             "seed": self.split_config.random_seed,
@@ -703,7 +779,12 @@ class ExecutionOrchestrator:
             "ablations": {
                 "enable_meta_memory": enable_mm,
                 "enable_value_model": enable_vm,
+                "enable_evaluator_feedback": enable_ef,
                 "condition": condition,
+            },
+            "experience": {
+                "experience_mode": self.experience_mode,
+                "parent_run_id": self.parent_run_id,
             },
             "llm_configuration": llm_cfg,
             "split_config": {
@@ -722,8 +803,12 @@ class ExecutionOrchestrator:
 
         warm_start_dict = {
             "history_mode": self.start_snapshot.get("history_mode", history_mode),
+            "experience_mode": self.experience_mode,
+            "experience_source": experience_source,
+            "parent_run_id": self.parent_run_id,
             "value_model_enabled": self.start_snapshot.get("value_model_enabled", enable_vm),
             "meta_memory_enabled": self.start_snapshot.get("meta_memory_enabled", enable_mm),
+            "evaluator_feedback_enabled": self.start_snapshot.get("evaluator_feedback_enabled", enable_ef),
             "condition": condition,
             "decision_corpus": {
                 "path": corpus_path_val,
@@ -775,18 +860,42 @@ class ExecutionOrchestrator:
             "resolved_experiment_config": resolved_exp_config,
             "config_hash": config_hash,
             "condition": condition,
+            "experience_mode": self.experience_mode,
+            "experience_source": experience_source,
+            "parent_run_id": self.parent_run_id,
+            "ablations": {
+                "enable_meta_memory": enable_mm,
+                "enable_value_model": enable_vm,
+                "enable_evaluator_feedback": enable_ef,
+                "condition": condition,
+            },
+            "experience": {
+                "experience_mode": self.experience_mode,
+                "experience_source": experience_source,
+                "experience_corpus_hash": start_corpus_hash,
+                "parent_run_id": self.parent_run_id,
+                "corpus_hash_before": self.transfer_corpus_csv_before_hash,
+                "corpus_hash_after": transfer_corpus_csv_after_hash,
+                "meta_hash_before": self.transfer_corpus_meta_before_hash,
+                "meta_hash_after": transfer_corpus_meta_after_hash,
+                "corpus_unmodified": corpus_unmodified,
+            },
             "start_snapshot_hash": start_corpus_hash,
             "warm_start": warm_start_dict,
             "warm_start_mode_corpus": {
                 "history_mode": self.start_snapshot.get("history_mode", history_mode),
-                "corpus_path": corpus_path_val,
+                "experience_mode": self.experience_mode,
+                "experience_source": experience_source,
+                "parent_run_id": self.parent_run_id,
+                "corpus_path": corpus_path_val or (str(Path("outputs") / self.run_id / "decision_logs" / "decision_dataset.csv") if history_mode == "independent" else None),
                 "corpus_snapshot_hash": start_corpus_hash,
                 "start_snapshot_hash": start_corpus_hash,
-                "meta_memory_path": meta_path_val,
+                "meta_memory_path": meta_path_val or (str(Path("outputs") / self.run_id / "decision_logs" / "meta_memory.jsonl") if history_mode == "independent" else None),
                 "meta_memory_snapshot_hash": start_meta_hash,
                 "meta_memory_start_snapshot_hash": start_meta_hash,
                 "enable_meta_memory": enable_mm,
                 "enable_value_model": enable_vm,
+                "enable_evaluator_feedback": enable_ef,
                 "condition": condition,
                 "dataset_fingerprint": getattr(profile, "dataset_fingerprint", None),
                 "decision_corpus": warm_start_dict["decision_corpus"],
@@ -846,21 +955,49 @@ class ExecutionOrchestrator:
         from datetime import datetime, timezone
 
         history_mode = getattr(engine, "history_mode", "independent")
+        experience_mode = getattr(engine, "experience_mode", self.experience_mode)
+        parent_run_id = getattr(engine, "parent_run_id", self.parent_run_id)
         enable_vm = getattr(engine, "enable_value_model", True)
         enable_mm = getattr(engine, "enable_meta_memory", True)
+        enable_ef = getattr(engine, "enable_evaluator_feedback", True)
         if self.resolved_config and "ablations" in self.resolved_config:
             enable_mm = self.resolved_config["ablations"].get("enable_meta_memory", enable_mm)
             enable_vm = self.resolved_config["ablations"].get("enable_value_model", enable_vm)
+            enable_ef = self.resolved_config["ablations"].get("enable_evaluator_feedback", enable_ef)
 
-        if history_mode == "independent":
-            corpus_path = Path("outputs") / self.run_id / "decision_logs" / "decision_dataset.csv"
-            meta_memory_path = Path("outputs") / self.run_id / "decision_logs" / "meta_memory.jsonl"
+        if experience_mode == "cold":
+            corpus_path = None
+            meta_memory_path = None
+            experience_source = "none"
+        elif experience_mode in ("independent", "none") or history_mode == "independent":
+            out_dir = Path("outputs") / self.run_id
+            corpus_path = out_dir / "decision_logs" / "decision_dataset.csv"
+            meta_memory_path = out_dir / "decision_logs" / "meta_memory.jsonl"
+            experience_source = "none"
+        elif experience_mode == "transfer":
+            t_dir = self.transfer_corpus_dir or getattr(engine, "transfer_corpus_dir", None) or Path("runs/transfer_corpus")
+            if not t_dir.exists() and Path("runs/decision_logs").exists():
+                t_dir = Path("runs/decision_logs")
+            corpus_path = t_dir / "decision_dataset.csv"
+            meta_memory_path = t_dir / "meta_memory.jsonl"
+            experience_source = "frozen_transfer_corpus"
+        elif experience_mode == "continual":
+            if parent_run_id:
+                p_dir = Path("outputs") / parent_run_id / "decision_logs"
+                corpus_path = p_dir / "decision_dataset.csv"
+                meta_memory_path = p_dir / "meta_memory.jsonl"
+            else:
+                c_dir = Path("runs/decision_logs")
+                corpus_path = c_dir / "decision_dataset.csv"
+                meta_memory_path = c_dir / "meta_memory.jsonl"
+            experience_source = "continual"
         else:
             corpus_path = Path("runs/decision_logs/decision_dataset.csv")
             meta_memory_path = Path("runs/decision_logs/meta_memory.jsonl")
+            experience_source = "shared"
 
-        def _compute_hash(p: Path) -> Optional[str]:
-            if not p.exists() or p.stat().st_size == 0:
+        def _compute_hash(p: Optional[Path]) -> Optional[str]:
+            if p is None or not p.exists() or p.stat().st_size == 0:
                 return None
             h = hashlib.sha256()
             with open(p, "rb") as f:
@@ -868,22 +1005,35 @@ class ExecutionOrchestrator:
                     h.update(chunk)
             return h.hexdigest()
 
-        c_hash = _compute_hash(corpus_path) if enable_vm else None
-        m_hash = _compute_hash(meta_memory_path) if enable_mm else None
-        c_path = str(corpus_path) if enable_vm else None
-        m_path = str(meta_memory_path) if enable_mm else None
+        c_path = str(corpus_path) if (enable_vm and corpus_path is not None) else None
+        m_path = str(meta_memory_path) if (enable_mm and meta_memory_path is not None) else None
+        c_hash = _compute_hash(corpus_path) if (enable_vm and corpus_path and corpus_path.exists()) else None
+        m_hash = _compute_hash(meta_memory_path) if (enable_mm and meta_memory_path and meta_memory_path.exists()) else None
 
-        condition = (
-            "full" if (enable_mm and enable_vm)
-            else ("MetaMemory OFF" if (not enable_mm and enable_vm)
-            else ("Value Model OFF" if (enable_mm and not enable_vm)
-            else "MetaMemory OFF, Value Model OFF"))
-        )
+        if enable_mm and enable_vm and enable_ef:
+            condition = "full"
+        elif not enable_mm and enable_vm and enable_ef:
+            condition = "MetaMemory OFF"
+        elif enable_mm and not enable_vm and enable_ef:
+            condition = "Value Model OFF"
+        elif enable_mm and enable_vm and not enable_ef:
+            condition = "Evaluator Feedback OFF"
+        else:
+            parts = []
+            if not enable_mm: parts.append("MetaMemory OFF")
+            if not enable_vm: parts.append("Value Model OFF")
+            if not enable_ef: parts.append("Evaluator Feedback OFF")
+            condition = ", ".join(parts) if parts else "full"
+
         now_iso = datetime.now(timezone.utc).isoformat()
         return {
             "history_mode": history_mode,
+            "experience_mode": experience_mode,
+            "experience_source": experience_source,
+            "parent_run_id": parent_run_id,
             "value_model_enabled": enable_vm,
             "meta_memory_enabled": enable_mm,
+            "evaluator_feedback_enabled": enable_ef,
             "condition": condition,
             "start_timestamp": now_iso,
             "decision_corpus": {

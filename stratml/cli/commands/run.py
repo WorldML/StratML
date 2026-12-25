@@ -111,9 +111,46 @@ def run_pipeline(args) -> None:
     abl_cfg = config.get("ablations", {})
     enable_meta_memory = abl_cfg.get("enable_meta_memory", True)
     enable_value_model = abl_cfg.get("enable_value_model", True)
+    enable_evaluator_feedback = abl_cfg.get("enable_evaluator_feedback", True)
+
+    exp_cfg = config.get("experience", {})
+    experience_mode = exp_cfg.get("mode", exp_cfg.get("experience_mode", "cold"))
+    parent_run_id = exp_cfg.get("parent_run_id")
+    transfer_corpus_dir = exp_cfg.get("transfer_corpus_dir")
 
     eval_budget = e.get("evaluation_budget", e.get("max_iterations", 20))
     system = config.get("system", config.get("execution", {}).get("system", "stratml"))
+
+    if system in ("autosklearn", "auto-sklearn", "auto_sklearn"):
+        from stratml.baselines.autosklearn_runner import AutoSklearnRunner
+        runner = AutoSklearnRunner(
+            evaluation_budget=eval_budget,
+            seed=seed,
+            run_id=run_id,
+            time_budget=e.get("timeout_per_run"),
+            split_method=config["split"]["method"],
+            test_size=config["split"]["test_size"],
+            allow_simulated=e.get("simulate_autosklearn", False),
+            resolved_config=config,
+            log=_console.print,
+        )
+        canonical_result = runner.run(d["path"], d["target_column"])
+
+        _console.print()
+        _console.rule("[bold green]Auto-sklearn Run Complete[/bold green]", style="green")
+        _console.print()
+        footer = Table.grid(padding=(0, 3))
+        footer.add_column(style="dim", width=18); footer.add_column(style="white")
+        footer.add_row("Run ID", f"[bold]{run_id}[/bold]")
+        footer.add_row("Output", str(out_dir))
+        footer.add_row("Budget", f"{canonical_result.evaluation_budget} evaluations")
+        footer.add_row("Evaluations Consumed", f"{canonical_result.actual_evaluations} (Fits: {canonical_result.actual_fits})")
+        footer.add_row("Best Val Score", f"{canonical_result.best_validation_score}")
+        footer.add_row("Best Test Score", f"{canonical_result.best_test_score}")
+        footer.add_row("Runtime", f"{canonical_result.runtime:.2f}s")
+        _console.print(footer)
+        _console.print()
+        return
 
     if system == "random_search":
         from stratml.baselines.random_search import RandomSearchEngine
@@ -136,6 +173,10 @@ def run_pipeline(args) -> None:
             llm_mode=config.get("llm_mode", e.get("llm_mode")),
             enable_meta_memory=enable_meta_memory,
             enable_value_model=enable_value_model,
+            enable_evaluator_feedback=enable_evaluator_feedback,
+            experience_mode=experience_mode,
+            parent_run_id=parent_run_id,
+            transfer_corpus_dir=transfer_corpus_dir,
         )
 
     orchestrator = ExecutionOrchestrator(
@@ -154,6 +195,9 @@ def run_pipeline(args) -> None:
         max_iterations=eval_budget,
         resolved_config=config,
         system=system,
+        experience_mode=experience_mode,
+        parent_run_id=parent_run_id,
+        transfer_corpus_dir=transfer_corpus_dir,
     )
     orchestrator.run(d["path"], d["target_column"])
 

@@ -114,7 +114,7 @@ def _load_training_data(
 
         # Apply history mode provenance filtering
         if "run_id" in df.columns and current_run_id:
-            if history_mode == "independent":
+            if history_mode in ("independent", "cold"):
                 df = df[df["run_id"] == current_run_id]
 
         if history_mode == "continual":
@@ -125,7 +125,7 @@ def _load_training_data(
         elif history_mode == "transfer":
             if current_dataset_fingerprint and "dataset_fingerprint" in df.columns:
                 df = df[df["dataset_fingerprint"] != current_dataset_fingerprint]
-            elif "dataset_id" in df.columns and current_dataset_id:
+            if "dataset_id" in df.columns and current_dataset_id:
                 df = df[df["dataset_id"] != current_dataset_id]
 
         if len(df) < _MIN_ROWS:
